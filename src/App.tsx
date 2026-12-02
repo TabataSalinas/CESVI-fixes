@@ -26,7 +26,7 @@ import WizardController from "./components/wizard/WizardController"
 import CoachMarks from "./components/wizard/CoachMarks"
 import { indexToStep, STEP_LABELS, type WizardStep } from "./lib/wizardMachine"
 import { exportUnityJson } from "./lib/exportUnity"
-import { downloadUnitySimulation } from "./lib/exportUnitySimulation"
+import { downloadUnitySimulation, obtenerAltitudTerreno } from "./lib/exportUnitySimulation"
 import { buildReportPdf } from "./lib/exportPdf.ts"
 import {
   type DroppedItem,
@@ -272,10 +272,13 @@ export default function App() {
   }
 
   // JSON completo para la simulación en Unity: geometría del mapa + datos de la entrevista
-  const handleExportUnitySimulation = () => {
+  const handleExportUnitySimulation = async () => {
     const iv = interview.interview
     if (!iv) return
+    setFeedback("Midiendo la altura del terreno para la simulación…")
+    const altitud = await obtenerAltitudTerreno(anchor, scenario.relativeImpact)
     downloadUnitySimulation({
+      altitud,
       caseId: iv.caseId,
       anchor,
       locationQuery,
@@ -289,7 +292,11 @@ export default function App() {
       modalidadDescripcion: interview.status?.modalidades[iv.modalidad],
       modelo: interview.status?.model,
     })
-    setFeedback(`JSON de simulación ${iv.caseId} para Unity descargado`)
+    setFeedback(
+      altitud === null
+        ? `JSON de simulación ${iv.caseId} descargado (sin altura del terreno: Unity usará su altura por defecto)`
+        : `JSON de simulación ${iv.caseId} para Unity descargado`,
+    )
   }
 
   const handleCreateNewCase = () => {

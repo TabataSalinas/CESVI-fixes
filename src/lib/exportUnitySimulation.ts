@@ -9,13 +9,26 @@
  * Los datos que el perito no tenía quedan en null y se listan en `datos_faltantes`,
  * para que la simulación decida qué suponer en lugar de inventar valores en silencio.
  */
-import type { GeoPosition } from "./geo"
+import { toLatLng, type GeoPosition } from "./geo"
 import type { RelativeEvidence, RelativeItem, RelativeVehicle } from "./migration"
 import { INTERVIEW_SKIPPED, type InterviewState } from "./interviewApi"
 import { getVehicleVariant, type VehicleVariant } from "../components/map/vehicleUtils"
+import {
+  categoriaVehiculo,
+  crearGeneradorIds,
+  densificar,
+  fichaEstatico,
+  fichaVehiculo,
+  rumbosRuta,
+  rutaAproximacion,
+  type Pose,
+} from "./unityEscena"
 
 export const UNITY_FORMAT = "cesvi.unity.simulacion"
-export const UNITY_FORMAT_VERSION = "3.1.0"
+export const UNITY_FORMAT_VERSION = "3.2.0"
+
+/** Cada cuántos metros se pone un keyframe para que Unity mida el suelo (ver unityEscena.densificar). */
+const PASO_KEYFRAMES_M = 2
 
 type Punto = { x: number; y: number }
 
@@ -33,6 +46,8 @@ export type UnitySimulationInput = {
   /** Descripción legible de la modalidad (p. ej. "Alcance (un vehículo golpea por detrás...)"). */
   modalidadDescripcion?: string
   modelo?: string
+  /** Altura del terreno (m sobre el nivel del mar) en el punto de impacto; ver obtenerAltitudTerreno. */
+  altitud?: number | null
 }
 
 const redondear = (n: number, decimales = 3) => {
@@ -84,16 +99,19 @@ const r = (n: number, decimales = 2) => redondear(n, decimales) + 0
 
 const rad = (g: number) => (g * Math.PI) / 180
 
-/** Dimensiones y masa de referencia por tipo de vehículo (ESTIMADAS, no vienen del expediente). */
-const FICHA_VEHICULO: Record<VehicleVariant, { categoria: string; largo: number; ancho: number; alto: number; masa: number }> = {
-  car: { categoria: "Automóvil", largo: 4.46, ancho: 1.74, alto: 1.46, masa: 1100 },
-  van: { categoria: "Camioneta", largo: 5.3, ancho: 1.95, alto: 1.9, masa: 2100 },
-  truck: { categoria: "Camión", largo: 8.5, ancho: 2.5, alto: 3.2, masa: 8000 },
-  bus: { categoria: "Autobús", largo: 12, ancho: 2.55, alto: 3.2, masa: 12000 },
-  motorcycle: { categoria: "Motocicleta", largo: 2.1, ancho: 0.8, alto: 1.2, masa: 200 },
-  bicycle: { categoria: "Bicicleta", largo: 1.8, ancho: 0.6, alto: 1.1, masa: 90 },
-  tractor: { categoria: "Tractor", largo: 4.5, ancho: 2.2, alto: 2.8, masa: 5000 },
+/**
+ * Categoría del catálogo de Unity (sedan, pickup, camion…) y medidas reales (ESTIMADAS, no vienen
+ * del expediente). Unity escala el modelo 3D con dimensiones_m; con una categoría fuera del
+ * catálogo ("Automóvil", "Camión") elegía un modelo al azar y el auto salía con otra forma.
+ */
+function fichaDe(tipo: string | undefined, ...textos: Array<string | null | undefined>) {
+  const vari = variante(tipo)
+  const categoria = categoriaVehiculo(vari, tipo, ...textos)
+  return { categoria, ...fichaVehiculo(vari, categoria) }
 }
+
+/** En Unity, rotacion_grados.y de los vehículos es el rumbo menos 180 (contrato). */
+const OFFSET_YAW_VEHICULOS = 180
 
 const VARIANTES: VehicleVariant[] = ["car", "van", "truck", "bus", "motorcycle", "bicycle", "tractor"]
 
@@ -208,94 +226,120 @@ export function buildUnitySimulation(input: UnitySimulationInput) {
     const vm = input.vehicles[id]?.speed
     return typeof vm === "number" && Number.isFinite(vm) ? vm : null
   }
-  const distAImpacto = (id: string) => {
+  /** Ruta de aproximación en coordenadas del ancla: posición, trayectoria dibujada e impacto. */
+  const rutaDe = (id: string): Punto[] => {
     const v = input.vehicles[id]
-    return v ? Math.hypot(v.x - imp.x, v.y - imp.y) : 0
+    if (!v) return []
+    return rutaAproximacion(v, v.trajectoryPoints ?? [], participa(id) ? imp : null)
   }
+  const largo = (pts: Punto[]) => pts.slice(1).reduce((s, p, i) => s + Math.hypot(p.x - pts[i].x, p.y - pts[i].y), 0)
   // Tiempo de impacto: el del asistente (p. ej. "00:03.38"); si no hay, el del vehículo que más tarda en llegar.
   const llegadas = ids
     .filter((id) => input.vehicles[id] && participa(id))
     .map((id) => {
       const vel = velocidadDe(id)
-      return vel && vel > 0 ? distAImpacto(id) / (vel / 3.6) : 0
+      return vel && vel > 0 ? largo(rutaDe(id)) / (vel / 3.6) : 0
     })
   const tImpacto = r(segundos(input.impactTime) ?? Math.max(0, ...llegadas))
   const frame = (t: number) => Math.round(t * FPS)
+  const rotUnity = (rumboGrados: number) => ({ x: 0, y: r(norm360(rumboGrados - OFFSET_YAW_VEHICULOS), 1), z: 0 })
+
+  /** Convierte poses (en metros respecto al impacto) en keyframes del contrato, con keyframes densos. */
+  const keyframesDe = (poses: Pose[]) =>
+    densificar(poses, PASO_KEYFRAMES_M).map((p) => ({
+      frame: frame(p.t),
+      tiempo_s: r(p.t),
+      fase: p.fase,
+      es_posicion_inicial: p.fase === "aproximacion" && p.t === poses[0].t,
+      posicion: { x: r(p.x), y: 0, z: r(p.z) },
+      rotacion_grados: rotUnity(p.yaw),
+      rotacion_quaternion: cuaternionY(norm360(p.yaw - OFFSET_YAW_VEHICULOS)),
+      rumbo_grados: r(p.yaw, 1),
+      velocidad_kmh: p.kmh === null ? null : r(p.kmh, 1),
+      velocidad_ms: p.kmh === null ? null : velocidadVector(p.kmh, p.yaw),
+      ...(p.extra ?? {}),
+    }))
 
   function datosUnity(id: string) {
     const v = input.vehicles[id]
     if (!v) return {}
-    const ficha = FICHA_VEHICULO[variante(v.type)]
+    const ficha = fichaDe(v.type, v.model, iv.vehiculos[id])
     const vel = velocidadDe(id)
     const interviene = participa(id)
     const capturado = norm360(v.rotation)
-    const haciaImpacto =
-      interviene && distAImpacto(id) > 0.01
-        ? norm360((Math.atan2(imp.x - v.x, imp.y - v.y) * 180) / Math.PI)
-        : capturado
-    const rumboIni = r(haciaImpacto, 1)
-    const posIni = aUnity(v)
-    const rot = (y: number) => ({ x: 0, y: r(y, 1), z: 0 })
+    const ruta = rutaDe(id)
+    const rumbos = rumbosRuta(ruta, capturado)
+    const rumboIni = r(rumbos[0] ?? capturado, 1)
+    const mps = vel && vel > 0 ? vel / 3.6 : 0
 
-    const llegada = vel && vel > 0 ? distAImpacto(id) / (vel / 3.6) : 0
+    const llegada = mps > 0 ? largo(ruta) / mps : 0
     const t0 = Math.max(0, r(tImpacto - llegada))
     const ajustado = tImpacto - llegada < -0.005
+    const local = (p: Punto) => ({ x: p.x - imp.x, z: p.y - imp.y })
 
-    const kf = (
-      fase: string,
-      t: number,
-      pos: { x: number; y: number; z: number },
-      yaw: number,
-      kmh: number | null,
-      extra: Record<string, unknown> = {},
-    ) => ({
-      frame: frame(t),
-      tiempo_s: r(t),
-      fase,
-      es_posicion_inicial: fase === "aproximacion",
-      posicion: pos,
-      rotacion_grados: rot(yaw),
-      rotacion_quaternion: cuaternionY(yaw),
-      velocidad_kmh: kmh === null ? null : r(kmh, 1),
-      velocidad_ms: kmh === null ? null : velocidadVector(kmh, rumboIni),
-      ...extra,
+    // Aproximación: un vértice por punto de la ruta, con el tiempo según la distancia recorrida.
+    const poses: Pose[] = []
+    let recorrido = 0
+    ruta.forEach((p, i) => {
+      if (i > 0) recorrido += Math.hypot(p.x - ruta[i - 1].x, p.y - ruta[i - 1].y)
+      const llegaAlImpacto = interviene && i === ruta.length - 1 && ruta.length > 1
+      const t = llegaAlImpacto ? tImpacto : t0 + (mps > 0 ? recorrido / mps : 0)
+      poses.push({
+        fase: llegaAlImpacto ? "impacto_inicial" : "aproximacion",
+        t,
+        ...local(p),
+        yaw: rumbos[i],
+        kmh: vel,
+        extra: i === 0 && ajustado ? { tiempo_ajustado: true } : undefined,
+      })
     })
-
-    const keyframes: Array<ReturnType<typeof kf>> = [
-      kf("aproximacion", t0, posIni, rumboIni, vel, ajustado ? { tiempo_ajustado: true } : {}),
-    ]
-    if (interviene) {
-      keyframes.push(kf("impacto_inicial", tImpacto, { x: 0, y: 0, z: 0 }, rumboIni, vel))
-      if (v.postImpactOffset) {
-        const fin = aUnity(v.postImpactOffset)
-        const rotFin = norm360(v.postImpactOffset.rotation)
-        const velPost = vel === null ? null : vel * 0.4
-        const tPos = r(tImpacto + 0.18)
-        const dFin = Math.hypot(fin.x, fin.z)
-        const vPostMs = velPost ? velPost / 3.6 : 0
-        const tFin = r(tPos + (vPostMs > 0 ? Math.max(1, (2 * dFin) / vPostMs) : 1.5))
-        keyframes.push(
-          kf(
-            "rotacion_poscolision",
-            tPos,
-            { x: r(fin.x / 2), y: 0, z: r(fin.z / 2) },
-            mezclaAngulo(rumboIni, rotFin, 0.5),
-            velPost,
-            { estimado: true },
-          ),
-          kf("detencion_posicion_final", tFin, fin, rotFin, 0),
-        )
-      }
+    if (interviene && ruta.length === 1) {
+      // El vehículo ya estaba en el punto de impacto.
+      poses.push({ fase: "impacto_inicial", t: tImpacto, x: 0, z: 0, yaw: rumboIni, kmh: vel })
     }
 
+    if (interviene && v.postImpactOffset) {
+      const fin = local(v.postImpactOffset)
+      const rotFin = norm360(v.postImpactOffset.rotation)
+      const rumboImpacto = poses[poses.length - 1].yaw
+      const velPost = vel === null ? null : vel * 0.4
+      const tPos = tImpacto + 0.18
+      const dFin = Math.hypot(fin.x, fin.z)
+      const vPostMs = velPost ? velPost / 3.6 : 0
+      const tFin = r(tPos + (vPostMs > 0 ? Math.max(1, (2 * dFin) / vPostMs) : 1.5))
+      poses.push(
+        {
+          fase: "rotacion_poscolision",
+          t: tPos,
+          x: fin.x / 2,
+          z: fin.z / 2,
+          yaw: mezclaAngulo(rumboImpacto, rotFin, 0.5),
+          kmh: velPost,
+          extra: { estimado: true },
+        },
+        { fase: "detencion_posicion_final", t: tFin, ...fin, yaw: rotFin, kmh: 0 },
+      )
+    }
+
+    // Unity necesita al menos 2 keyframes; un vehículo quieto repite su pose.
+    if (poses.length < 2) {
+      const p = poses[0] ?? { fase: "estacionado", t: 0, ...local(v), yaw: capturado, kmh: 0 }
+      poses.splice(0, poses.length, { ...p, fase: "estacionado", t: 0 }, { ...p, fase: "estacionado", t: Math.max(tImpacto, 1) })
+    }
+
+    const keyframes = keyframesDe(poses)
     return {
       id_unity: `vehiculo_${id.replace(/\D/g, "") || id.toLowerCase()}`,
       etiqueta: id,
       categoria: ficha.categoria,
       direccion_cardinal_capturada: v.direction ?? null,
       rumbo_capturado_grados: r(capturado, 1),
-      rumbo_recalculado_hacia_impacto: interviene && Math.abs(haciaImpacto - capturado) > 1,
-      transform_inicial: { posicion: posIni, rotacion_grados: rot(rumboIni), escala: { x: r(v.scale ?? 1), y: r(v.scale ?? 1), z: r(v.scale ?? 1) } },
+      rumbo_recalculado_hacia_impacto: interviene && Math.abs(((capturado - rumboIni + 540) % 360) - 180) > 1,
+      transform_inicial: {
+        posicion: keyframes[0].posicion,
+        rotacion_grados: keyframes[0].rotacion_grados,
+        escala: { x: r(v.scale ?? 1), y: r(v.scale ?? 1), z: r(v.scale ?? 1) },
+      },
       dimensiones_m: { largo: ficha.largo, ancho: ficha.ancho, alto: ficha.alto },
       dimensiones_estimadas: true,
       masa_kg: ficha.masa,
@@ -350,40 +394,85 @@ export function buildUnitySimulation(input: UnitySimulationInput) {
   const respuestas: Record<string, unknown> = {}
   for (const id of Object.keys(temas)) respuestas[id] = dato(e, id)
 
-  // --- Elementos estáticos (evidencias y objetos del mapa) ---
-  const elementosEstaticos = [
-    ...input.evidence.map((ev) => ({
-      id: `evidencia_${ev.label}`,
-      tipo: "indicio",
-      descripcion: `Indicio ${ev.label}`,
-      transform: {
-        posicion: aUnity(ev),
-        rotacion_grados: { x: 0, y: 0, z: 0 },
-        escala: { x: 0.3, y: 0.3, z: 0.3 },
+  // --- Vehículos estáticos del catálogo (estacionados, detenidos…) ---
+  // Van en vehiculos[] con 2 keyframes iguales: así Unity usa su modelo 3D y medidas reales.
+  const esVehiculo = (o: RelativeItem) => o.kind === "vehicle" || o.kind === "static-vehicle"
+  const idEstacionado = crearGeneradorIds()
+  const tFinEscena = Math.max(1, ...vehiculos.flatMap((v) => (v.keyframes ?? []).map((k) => k.tiempo_s)))
+  const vehiculosEstaticos = input.droppedItems.filter(esVehiculo).map((o) => {
+    const ficha = fichaDe(o.kind === "vehicle" ? getVehicleVariant(o.label) : "car", o.label)
+    const yaw = norm360(o.rotation ?? 0)
+    const pose: Pose = { fase: "estacionado", t: 0, x: o.x - imp.x, z: o.y - imp.y, yaw, kmh: 0 }
+    const keyframes = keyframesDe([pose, { ...pose, t: tFinEscena }])
+    const id = idEstacionado("estacionado")
+    return {
+      id,
+      etiqueta: id,
+      descripcion: o.label,
+      id_mapa: o.id,
+      en_mapa: true,
+      participa_en_impacto: false,
+      categoria: ficha.categoria,
+      transform_inicial: {
+        posicion: keyframes[0].posicion,
+        rotacion_grados: keyframes[0].rotacion_grados,
+        escala: { x: r(o.scale || 1), y: r(o.scale || 1), z: r(o.scale || 1) },
       },
-      collider: { tipo: "SphereCollider", radio: 0.15 },
-    })),
-    ...input.droppedItems.map((o) => {
-      const esSenal = /se(ñ|n)al|sem(á|a)foro|\balto\b|ceda|poste/i.test(o.label)
-      const esVehiculo = o.kind === "vehicle" || o.kind === "static-vehicle"
-      const ficha = FICHA_VEHICULO[variante(o.label)]
-      const k = o.scale || 1
+      dimensiones_m: { largo: ficha.largo, ancho: ficha.ancho, alto: ficha.alto },
+      dimensiones_estimadas: true,
+      masa_kg: ficha.masa,
+      masa_estimada: true,
+      velocidad_inicial_kmh: 0,
+      keyframes,
+    }
+  })
+
+  // --- Elementos estáticos (evidencias y objetos del mapa) ---
+  // La id decide el modelo en Unity: lleva la palabra clave del contrato y un número
+  // (arbol_1, arbol_2…), así dos objetos iguales ya no comparten id ni salen como bloque genérico.
+  // escala = medidas reales en metros (x ancho, y alto, z largo) multiplicadas por la escala del mapa.
+  const idEstatico = crearGeneradorIds()
+  const elementosEstaticos = [
+    ...input.evidence.map((ev) => {
+      const ficha = fichaEstatico("indicio")
       return {
-        id: o.id,
-        tipo: esSenal ? "senalizacion" : esVehiculo ? "vehiculo_estatico" : o.kind === "object" ? "objeto" : o.kind,
-        descripcion: o.label,
+        id: idEstatico(ficha.clave),
+        tipo: ficha.tipo,
+        etiqueta: ev.label,
+        descripcion: `Indicio ${ev.label}`,
         transform: {
-          posicion: aUnity(o),
-          rotacion_grados: { x: 0, y: rumbo(o.rotation) ?? 0, z: 0 },
-          escala: esSenal ? { x: r(0.4 * k), y: r(3 * k), z: r(0.4 * k) } : { x: r(k), y: r(k), z: r(k) },
+          posicion: aUnity(ev),
+          rotacion_grados: { x: 0, y: 0, z: 0 },
+          escala: ficha.escala,
         },
-        collider: esSenal
-          ? { tipo: "CylinderCollider", radio: 0.2, altura: 3 }
-          : esVehiculo
-            ? { tipo: "BoxCollider", tamano: { x: ficha.ancho, y: ficha.alto, z: ficha.largo } }
-            : { tipo: "BoxCollider", tamano: { x: 1, y: 1, z: 1 } },
+        escala_estimada: true,
+        collider: { tipo: "BoxCollider", tamano: ficha.escala },
       }
     }),
+    ...input.droppedItems
+      .filter((o) => !esVehiculo(o))
+      .map((o) => {
+        const ficha = fichaEstatico(o.label)
+        const k = o.scale || 1
+        const escala = { x: r(ficha.escala.x * k), y: r(ficha.escala.y * k), z: r(ficha.escala.z * k) }
+        return {
+          id: idEstatico(ficha.clave),
+          tipo: ficha.tipo,
+          etiqueta: o.label,
+          descripcion: o.label,
+          id_mapa: o.id,
+          transform: {
+            posicion: aUnity(o),
+            rotacion_grados: { x: 0, y: rumbo(o.rotation) ?? 0, z: 0 },
+            escala,
+          },
+          escala_estimada: true,
+          collider:
+            ficha.tipo === "senalizacion"
+              ? { tipo: "CylinderCollider", radio: r(Math.max(escala.x, escala.z) / 2), altura: escala.y }
+              : { tipo: "BoxCollider", tamano: escala },
+        }
+      }),
   ]
 
   // --- Registro de impactos ---
@@ -426,7 +515,7 @@ export function buildUnitySimulation(input: UnitySimulationInput) {
         "Posiciones, rumbos, velocidades y posición final salen del expediente. Masas, dimensiones, mu, tiempos post-impacto y energía son ESTIMADOS (marcados con *_estimad*/estimado).",
       unidades: {
         posicion: "metros",
-        escala: "multiplicador (1 = tamaño original del prefab)",
+        escala: "metros reales en elementos_estaticos (x ancho, y alto, z largo); en vehículos Unity usa dimensiones_m",
         rotacion: "grados",
         tiempo: "segundos",
         velocidad: "km/h y m/s",
@@ -438,10 +527,12 @@ export function buildUnitySimulation(input: UnitySimulationInput) {
         Y: "Arriba",
         Z: "Norte",
         origen: "punto de impacto (0,0,0)",
-        rotacion_y: "rumbo en grados desde el Norte, sentido horario",
+        rotacion_y: "elementos estáticos: rumbo en grados desde el Norte, sentido horario; vehículos: rumbo menos 180 (ver offset_yaw_vehiculos_grados y rumbo_grados de cada keyframe)",
         nota: "Los campos 'transform_inicial', 'keyframes', 'elementos_estaticos' y 'registro_impactos' usan este sistema. 'posicion_inicial', 'trayectoria' y 'posicion_final' siguen en metros respecto al ancla (ver sistema_coordenadas).",
       },
       fps: FPS,
+      offset_yaw_vehiculos_grados: OFFSET_YAW_VEHICULOS,
+      keyframes_cada_m: PASO_KEYFRAMES_M,
     },
     sistema_coordenadas: {
       tipo: "ENU local (plano tangente al ancla)",
@@ -459,7 +550,12 @@ export function buildUnitySimulation(input: UnitySimulationInput) {
       origen_geografico: {
         latitud: input.anchor.lat,
         longitud: input.anchor.lng,
-        nota: "Solo referencia para ubicar el origen en el mapa; Unity usa posicion en metros.",
+        // Altura del terreno en el impacto. Sin ella Unity usa su altura por defecto y, si el
+        // terreno real queda lejos de ella, no encuentra el suelo y los vehículos quedan bajo el mapa.
+        ...(typeof input.altitud === "number" && Number.isFinite(input.altitud)
+          ? { altura: r(input.altitud, 1), altura_fuente: "Open-Meteo (modelo de elevación Copernicus 90 m)", altura_estimada: true }
+          : {}),
+        nota: "Solo referencia para ubicar el origen en el mapa; Unity usa posicion en metros y mide el suelo con Cesium.",
       },
       condiciones: {
         clima: climaDe(texto(e, "iluminacion")),
@@ -478,7 +574,7 @@ export function buildUnitySimulation(input: UnitySimulationInput) {
       maniobra_reversa: texto(e, "maniobra_reversa"),
       volcadura_vueltas: texto(e, "vueltas_volcadura"),
     },
-    vehiculos,
+    vehiculos: [...vehiculos, ...vehiculosEstaticos],
     impacto: {
       posicion: punto(input.impact),
       tiempo: input.impactTime ?? null,
@@ -528,4 +624,31 @@ export function downloadUnitySimulation(input: UnitySimulationInput): UnitySimul
   link.remove()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   return data
+}
+
+/**
+ * Altura del terreno (m sobre el nivel del mar) en el punto de impacto, para escena.origen_geografico.altura.
+ * Usa la API gratuita de elevación de Open-Meteo. Si no responde a tiempo devuelve null y el JSON
+ * sale sin altura (Unity usa su altura por defecto), igual que antes.
+ */
+export async function obtenerAltitudTerreno(
+  anchor: GeoPosition,
+  impact: Punto,
+  timeoutMs = 4000,
+): Promise<number | null> {
+  const { lat, lng } = toLatLng(anchor, impact)
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const url = `https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(6)}&longitude=${lng.toFixed(6)}`
+    const res = await fetch(url, { signal: ctrl.signal })
+    if (!res.ok) return null
+    const data = (await res.json()) as { elevation?: number[] }
+    const h = data.elevation?.[0]
+    return typeof h === "number" && Number.isFinite(h) ? h : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
 }
